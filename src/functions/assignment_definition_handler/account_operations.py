@@ -137,52 +137,47 @@ def account_operations_handler(controller: Config_object, payload: dict):
         case "moved":
             controller.clients.logger.info(f"Organizations action detected. Account is moved")
 
-            # When moving accounts, root scoped permissions shouldn't be removed
-            if not parent_old_ou_name.startswith("r-"):
-                delete_result = query_dynamo_table(
+            # When moving accounts, root scoped permissions shouldn't be removed or recreated
+            old_grants = ou_grants(controller, parent_old_ou_name)
+            new_grants = ou_grants(controller, parent_ou_name)
+
+            # DELETE and CREATE run in parallel via SQS with no ordering, so deleting a grant
+            # that both OUs carry can land after its CREATE and remove the access for good.
+            for idp_principal, permission_set_name in old_grants - new_grants:
+                process_records(
                     controller,
-                    (
-                        "root"
-                        if parent_old_ou_name.startswith("r-")
-                        else controller.clients.org.describe_ou_name(parent_old_ou_name)
-                    ),
+                    account_id,
+                    idp_principal,
+                    permission_set_name,
+                    controller.data.ACTION_TYPE_DELETE,
                 )
 
-                for item in delete_result["Items"]:
-                    aws_principal, idp_principal, permission_set_name = item[
-                        controller.config.map_sortkey_name
-                    ]["S"].split(controller.config.associationid_concat_char)
-
-                    process_records(
-                        controller,
-                        account_id,
-                        idp_principal,
-                        permission_set_name,
-                        controller.data.ACTION_TYPE_DELETE,
-                    )
-
-            # When moving accounts, root scoped permissions shouldn't need to be recreated
-            if not parent_ou_name.startswith("r-"):
-                create_result = query_dynamo_table(
-                    controller, controller.clients.org.describe_ou_name(parent_ou_name)
+            for idp_principal, permission_set_name in new_grants:
+                process_records(
+                    controller,
+                    account_id,
+                    idp_principal,
+                    permission_set_name,
+                    controller.data.ACTION_TYPE_CREATE,
                 )
-                for item in create_result["Items"]:
-                    aws_principal, idp_principal, permission_set_name = item[
-                        controller.config.map_sortkey_name
-                    ]["S"].split(controller.config.associationid_concat_char)
-
-                    process_records(
-                        controller,
-                        account_id,
-                        idp_principal,
-                        permission_set_name,
-                        controller.data.ACTION_TYPE_CREATE,
-                    )
 
     return {
         "statusCode": 200,
         "body": json.dumps("Received Organizations Event has been successfully processed."),
     }
+
+
+def ou_grants(controller, ou_id: str) -> set:
+    if ou_id.startswith("r-"):
+        return set()
+    result = query_dynamo_table(controller, controller.clients.org.describe_ou_name(ou_id))
+    grants = set()
+    for item in result["Items"]:
+        _, idp_principal, permission_set_name = item[controller.config.map_sortkey_name][
+            "S"
+        ].split(controller.config.associationid_concat_char)
+        grants.add((idp_principal, permission_set_name))
+    return grants
 
 
 def query_dynamo_table(controller, query_key) -> dict:
